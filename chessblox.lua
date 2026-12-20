@@ -36,8 +36,8 @@ local HUB_VERSION = "1.0.0"
 local CONFIG = {
 	Enabled = true,
 	EngineMode = "Hybrid", -- "Hybrid" | "Stockfish" | "Luau" | "LocalWS"
-	PlayStyle = "Full", -- "Full" (strongest) | "SuperGM" | "GM" | "Master"
-	StockfishDepth = 18, -- 8..18 (VPS SF19 max depth)
+	PlayStyle = "GM", -- "Full" | "SuperGM" | "GM" | "Master" (default matches RoChess)
+	StockfishDepth = 15, -- 8..18 (VPS SF19 max depth; RoChess default 15)
 	LuauMaxDepth = 7, -- 3..8
 	LuauTimeBudget = 0.75, -- seconds
 	VpsApiUrl = "https://recipes-est-bowl-ones.trycloudflare.com",
@@ -54,13 +54,14 @@ local CONFIG = {
 	ArrowColor = Color3.fromRGB(56, 217, 169),
 	OnlyMyTurn = true,
 	AutoPlay = false,
-	AutoDelayMin = 0.35,
-	AutoDelayMax = 1.0,
+	AutoDelayMin = 1.0,
+	AutoDelayMax = 5.0,
 	TimerHumanizer = true,
 	TimerRandomizer = true,
 	TimerRandomRange = 0.8, -- seconds total spread (±0.5 * range)
 	TimerFast = false,
 	TimerBlitz = false,
+	AggressivePremove = false, -- Smart adaptive premove during opponent's turn
 	SmartDelay = true,
 	FastOpeningMoves = 5,
 	EndgamePieces = 10,
@@ -81,8 +82,16 @@ local STATE = {
 	ActiveEngine = "Ready",
 	ActiveEngineKind = "idle",
 	CurrentResult = nil,
+	LastMyTurnResult = nil,
+	PremoveKey = "",
+	PremoveGen = 0,
+	PremoveQueued = nil, -- { fromSq, toSq, promo, uci, san, ply, reason }
+	PremoveQueuedAt = 0,
 	EvalWhiteCp = 0,
 	EvalMate = nil,
+	LastEvalCp = nil,
+	LastOppUci = nil,
+	AutoPhaseTag = "",
 	LastAutoKey = "",
 	AutoGen = 0,
 	AutoPending = false,
@@ -2127,66 +2136,200 @@ local function queryLocalWs(fen, depth, cancelFn)
 end
 
 local GM_STYLE_PROFILES = {
-	Full = { maxLossCp = 0, pickTop = 1, randP = 0 },
-	SuperGM = { maxLossCp = 22, pickTop = 2, randP = 0.22 },
-	GM = { maxLossCp = 42, pickTop = 3, randP = 0.38 },
-	Master = { maxLossCp = 78, pickTop = 3, randP = 0.56 },
+	SuperGM = { openGap = 25, midGap = 26, winGap = 45, endGap = 18, p2Close = 0.36, p3Close = 0.09, p2Med = 0.20, openW = { 56, 30, 14 } },
+	GM = { openGap = 38, midGap = 52, winGap = 78, endGap = 30, p2Close = 0.50, p3Close = 0.16, p2Med = 0.34, openW = { 44, 34, 22 } },
+	Master = { openGap = 52, midGap = 85, winGap = 115, endGap = 48, p2Close = 0.58, p3Close = 0.24, p2Med = 0.42, openW = { 36, 36, 28 } },
 }
 
-local function applyGmStyle(fen, rawRes)
-	if not rawRes or not rawRes.lines or #rawRes.lines < 2 then
-		return rawRes
+local function isEdgePawnPush(uci)
+	return uci == "a2a3" or uci == "a2a4" or uci == "h2h3" or uci == "h2h4"
+		or uci == "a7a6" or uci == "a7a5" or uci == "h7h6" or uci == "h7h5"
+end
+
+-- Ported from RoChess applyGmMoveShaper: proper side perspective, opening repertoire weights,
+-- phase-aware centipawn gaps, defense tightening, edge-pawn avoidance, and eval-floor guards.
+local function applyGmMoveShaper(fen, rawRes, ply, isMyTurn)
+	if not rawRes then return nil end
+	local out = table.clone(rawRes)
+	local baseName = (rawRes.source == "VpsSF") and ((rawRes.engineName or "Stockfish 19") .. " VPS")
+		or (rawRes.engineName or rawRes.source or "Stockfish")
+
+	local effStyle = CONFIG.PlayStyle or "GM"
+	local prof = GM_STYLE_PROFILES[effStyle]
+	if not prof or not isMyTurn then
+		out.gmRank = 1
+		out.gmLossCp = 0
+		out.engineKind = (rawRes.source == "VpsSF") and "vpssf" or (rawRes.engineKind or "stockfish")
+		out.engineLabel = string.format("%s · %s (PV1)", baseName, effStyle)
+		return out
 	end
-	if rawRes.mate and rawRes.mate ~= 0 then
-		return rawRes
+
+	local fenParts = string.split(fen, " ")
+	local side = (fenParts[2] == "b") and -1 or 1
+	local pv1 = (type(rawRes.lines) == "table" and rawRes.lines[1]) or nil
+	local rawTopCp = (pv1 and pv1.evalCp) or rawRes.evalCp or 0
+	local myEval1 = rawTopCp * side
+
+	-- Ensure pvGapCp is populated even when the server omits it
+	if out.pvGapCp == nil and type(rawRes.lines) == "table" and rawRes.lines[2] and pv1 then
+		local ln2 = rawRes.lines[2]
+		if pv1.mate == nil and ln2.mate == nil then
+			out.pvGapCp = math.max(0, myEval1 - ((ln2.evalCp or 0) * side))
+		end
 	end
-	local prof = GM_STYLE_PROFILES[CONFIG.PlayStyle] or GM_STYLE_PROFILES.GM
-	if prof.pickTop <= 1 or prof.maxLossCp <= 0 then
-		rawRes.engineKind = (rawRes.source == "VpsSF") and "vpssf" or "stockfish"
-		return rawRes
+
+	if type(rawRes.lines) ~= "table" or #rawRes.lines < 2 or not pv1 then
+		out.gmRank = 1
+		out.gmLossCp = 0
+		out.engineKind = "gm"
+		out.engineLabel = string.format("%s · %s (PV1)", baseName, effStyle)
+		return out
 	end
-	local top = rawRes.lines[1]
-	local topEval = top.evalCp or 0
-	local candidates = { top }
-	for i = 2, math.min(#rawRes.lines, prof.pickTop) do
-		local ln = rawRes.lines[i]
-		if ln and (not ln.mate or ln.mate == 0) then
-			local loss = topEval - (ln.evalCp or 0)
-			-- Note: evalCp sign is side-to-move or white; guard abs difference carefully
-			if math.abs(loss) <= prof.maxLossCp then
-				table.insert(candidates, ln)
+
+	-- Never deviate from forced mate sequences
+	if pv1.mate ~= nil then
+		out.gmRank = 1
+		out.gmLossCp = 0
+		out.engineKind = "gm"
+		out.engineLabel = string.format("%s · %s (PV1)", baseName, effStyle)
+		return out
+	end
+
+	local curPly = tonumber(ply) or 0
+	local totalPieces = countFenPieces(fen)
+
+	local function getGap(ln)
+		if not ln or ln.mate ~= nil then
+			return 99999
+		end
+		return math.max(0, myEval1 - ((ln.evalCp or 0) * side))
+	end
+
+	-- Eval-floor guard: never throw away a winning position or blunder into a lost game
+	local function isSafeCandidate(ln)
+		if not ln or ln.mate ~= nil then
+			return false
+		end
+		local candEval = (ln.evalCp or 0) * side
+		if myEval1 >= 150 and candEval < 60 then
+			return false
+		end
+		if myEval1 >= -60 and candEval < -160 then
+			return false
+		end
+		return true
+	end
+
+	local pv2 = rawRes.lines[2]
+	local pv3 = rawRes.lines[3]
+	local gap2 = getGap(pv2)
+	local gap3 = getGap(pv3)
+	local picked = pv1
+	local pickedGap = 0
+
+	if curPly <= 7 then
+		-- Opening repertoire diversity (e4/d4/Nf3/c4, Sicilian/e5/Caro-Kann/etc.)
+		local cands = { { ln = pv1, w = prof.openW[1], g = 0 } }
+		if pv2 and gap2 <= prof.openGap and isSafeCandidate(pv2) then
+			table.insert(cands, { ln = pv2, w = prof.openW[2], g = gap2 })
+		end
+		if pv3 and gap3 <= prof.openGap and isSafeCandidate(pv3) then
+			table.insert(cands, { ln = pv3, w = prof.openW[3], g = gap3 })
+		end
+		local totalW = 0
+		for _, c in ipairs(cands) do totalW += c.w end
+		local roll = math.random() * totalW
+		local acc = 0
+		for _, c in ipairs(cands) do
+			acc += c.w
+			if roll <= acc then
+				picked = c.ln
+				pickedGap = c.g
+				break
+			end
+		end
+	else
+		local maxGap = (totalPieces <= (CONFIG.EndgamePieces or 10)) and prof.endGap
+			or ((myEval1 >= 180) and prof.winGap or prof.midGap)
+		if myEval1 < -120 then
+			-- Tighten precision while defending so we don't collapse
+			maxGap = math.max(10, math.floor(maxGap * 0.5))
+		end
+
+		local closeCut = math.max(6, math.floor(maxGap * 0.40))
+		local medCut = math.max(closeCut + 2, math.floor(maxGap * 0.72))
+
+		if pv2 and gap2 <= maxGap and isSafeCandidate(pv2) then
+			local r = math.random()
+			local edgeBonus = (gap2 <= closeCut and isEdgePawnPush(pv1.best) and not isEdgePawnPush(pv2.best)) and 0.16 or 0
+			local pv3Ok = pv3 and isSafeCandidate(pv3)
+			if gap2 <= closeCut then
+				local p3 = (pv3Ok and gap3 <= math.min(maxGap, medCut)) and prof.p3Close or 0
+				local p2 = math.min(0.70, prof.p2Close + edgeBonus)
+				if r < p3 then
+					picked, pickedGap = pv3, gap3
+				elseif r < p3 + p2 then
+					picked, pickedGap = pv2, gap2
+				end
+			elseif gap2 <= medCut then
+				local p3 = (pv3Ok and gap3 <= maxGap) and (prof.p3Close * 0.55) or 0
+				local p2 = math.min(0.56, prof.p2Med + edgeBonus)
+				if r < p3 then
+					picked, pickedGap = pv3, gap3
+				elseif r < p3 + p2 then
+					picked, pickedGap = pv2, gap2
+				end
+			else
+				if r < (prof.p2Med * 0.55) then
+					picked, pickedGap = pv2, gap2
+				end
 			end
 		end
 	end
-	if #candidates >= 2 and math.random() < prof.randP then
-		local pick = candidates[math.random(2, #candidates)]
-		local shaped = enrichMoveInfo(fen, {
-			best = pick.best,
-			ponder = pick.ponder,
-			evalCp = pick.evalCp,
-			mate = pick.mate,
-			depth = pick.depth or rawRes.depth,
-			ms = rawRes.ms,
-			pv = pick.pv,
-			lines = rawRes.lines,
-			multipv = rawRes.multipv,
-			source = rawRes.source,
-			engineName = (rawRes.engineName or "Stockfish 19") .. " (" .. CONFIG.PlayStyle .. ")",
-			engineKind = "gm",
-		})
-		if shaped then
-			return shaped
-		end
+
+	if picked.rank and picked.rank > 1 then
+		out.best = picked.best
+		out.ponder = picked.ponder
+		out.evalCp = picked.evalCp
+		out.mate = picked.mate
+		out.pv = picked.pv
+		out.san = nil
+		out.ponderFrom = nil
+		out.ponderTo = nil
+		out = enrichMoveInfo(fen, out) or out
+		out.gmRank = picked.rank
+		out.gmLossCp = pickedGap
+		out.engineLabel = string.format("%s · %s (PV%d -%dcp)", baseName, effStyle, picked.rank, pickedGap)
+		out.engineKind = "gm"
+	else
+		out.gmRank = 1
+		out.gmLossCp = 0
+		out.engineLabel = string.format("%s · %s (PV1)", baseName, effStyle)
+		out.engineKind = "gm"
 	end
-	rawRes.engineKind = (CONFIG.PlayStyle == "Full") and "vpssf" or "gm"
-	return rawRes
+	return out
 end
 
-local function solvePosition(fen, recentUcis, gen, myClockMs)
+local function solvePosition(fen, recentUcis, gen, myClockMs, isMyTurn)
 	local f4 = fen4Key(fen)
-	local ckey = f4 .. "|" .. CONFIG.EngineMode .. "|" .. CONFIG.PlayStyle
+	local wantMultiPv = 1
+	if (CONFIG.PlayStyle or "GM") ~= "Full" and not CONFIG.TimerBlitz then
+		if type(myClockMs) == "number" and myClockMs > 0 and myClockMs < 12000 then
+			wantMultiPv = 1
+		elseif type(myClockMs) == "number" and myClockMs > 0 and myClockMs < 25000 then
+			wantMultiPv = 2
+		else
+			wantMultiPv = 3
+		end
+	end
+	local cacheGroup = (wantMultiPv >= 3) and "sf3" or ((wantMultiPv == 2) and "sf2" or "sf")
+	local ckey = f4 .. "|" .. CONFIG.EngineMode .. "|" .. cacheGroup
+	local plyNow = type(recentUcis) == "table" and #recentUcis or 0
 	if STATE.Cache[ckey] then
 		local cached = STATE.Cache[ckey]
+		if cached.source == "VpsSF" and isMyTurn then
+			return applyGmMoveShaper(fen, cached, plyNow, true)
+		end
 		return cached
 	end
 	local cancelFn = function()
@@ -2194,7 +2337,6 @@ local function solvePosition(fen, recentUcis, gen, myClockMs)
 	end
 	local mode = CONFIG.EngineMode
 	local depth = math.clamp(CONFIG.StockfishDepth or 15, 8, 18)
-	local multipv = (CONFIG.PlayStyle == "Full") and 1 or 3
 	local lowClock = (type(myClockMs) == "number" and myClockMs > 0 and myClockMs < 15000) or CONFIG.TimerBlitz or CONFIG.TimerFast
 	local res = nil
 
@@ -2203,15 +2345,16 @@ local function solvePosition(fen, recentUcis, gen, myClockMs)
 		if res then res.engineKind = "localws" end
 	elseif mode == "Hybrid" or mode == "Stockfish" then
 		if hasVpsConfigured() and os.clock() >= STATE.VpsCooldownUntil then
-			local mt = lowClock and 260 or 1100
-			local dReq = lowClock and math.min(depth, 13) or depth
-			res = queryVpsStockfish(fen, dReq, mt, lowClock and 1 or multipv, lowClock and 1.6 or 3.6, cancelFn)
+			local mt = lowClock and 120 or (wantMultiPv == 3 and 300 or (wantMultiPv == 2 and 120 or 260))
+			local dReq = lowClock and math.min(depth, 14) or depth
+			local timeout = lowClock and 1.35 or 2.4
+			res = queryVpsStockfish(fen, dReq, mt, lowClock and 1 or wantMultiPv, timeout, cancelFn)
 			if res then
-				res = applyGmStyle(fen, res)
+				res.engineKind = (CONFIG.PlayStyle == "Full") and "vpssf" or "gm"
 			end
 		end
 		if not res and not cancelFn() and os.clock() >= STATE.SfCooldownUntil then
-			res = queryStockfishOnline(fen, math.min(depth, 15), 2.5, cancelFn)
+			res = queryStockfishOnline(fen, math.min(depth, 15), 2.4, cancelFn)
 			if res then res.engineKind = "stockfish" end
 		end
 	end
@@ -2255,6 +2398,9 @@ local function solvePosition(fen, recentUcis, gen, myClockMs)
 
 	if res and not cancelFn() then
 		cachePut(ckey, res)
+		if res.source == "VpsSF" and isMyTurn then
+			return applyGmMoveShaper(fen, res, plyNow, true)
+		end
 	end
 	return res
 end
@@ -2837,79 +2983,183 @@ local function getTimerModeLabel()
 	return "FIXED"
 end
 
-local function computeAutoDelay(fen, res, myClockMs, oppClockMs)
-	local lo, hi
+local function randTriangular(lo, hi)
+	if hi <= lo then return lo end
+	return lo + ((math.random() + math.random()) * 0.5) * (hi - lo)
+end
+
+-- Ported from RoChess computeSmartAutoDelay: time-control scaling, forced/mate snap,
+-- opening ramp, recapture detection, complexity-aware middlegame (pvGapCp & evalSwing),
+-- monotonic clock safety cap, Max Clock Lead Cap, and anti-repeat jitter.
+local function computeAutoDelay(fen, res, myClockMs, oppClockMs, baseMs, ply, lastOppUci)
 	if CONFIG.TimerBlitz then
-		lo, hi = 0.16, 0.34
-	elseif CONFIG.TimerFast then
-		lo, hi = 0.28, 0.60
-	else
-		lo = math.min(CONFIG.AutoDelayMin, CONFIG.AutoDelayMax)
-		hi = math.max(CONFIG.AutoDelayMin, CONFIG.AutoDelayMax)
+		local lo, hi = 0.14, 0.32
+		if type(myClockMs) == "number" and myClockMs > 0 and myClockMs < 12000 then
+			hi = 0.22
+		end
+		local delay = CONFIG.TimerHumanizer and randTriangular(lo, hi) or (lo + hi) * 0.5
+		if CONFIG.TimerRandomizer then
+			local spread = math.clamp(tonumber(CONFIG.TimerRandomRange) or 0, 0, 5.0) * 0.22
+			delay = delay + ((math.random() + math.random()) * 0.5 - 0.5) * spread
+		end
+		delay = math.clamp(delay, 0.10, 0.60)
+		STATE.LastDelaySec = delay
+		return delay, "Blitz"
 	end
 
-	local delay
-	if CONFIG.TimerHumanizer then
-		local fullmove = tonumber(string.match(fen or "", "%s+(%d+)$")) or 1
-		local pieces = countFenPieces(fen)
-		if fullmove <= CONFIG.FastOpeningMoves then
-			delay = lo * 0.55 + ((math.random() + math.random()) * 0.5) * (hi - lo) * 0.55
-		elseif pieces <= CONFIG.EndgamePieces then
-			delay = lo * 0.5 + ((math.random() + math.random()) * 0.5) * (hi - lo) * 0.5
-		else
-			local r = (math.random() + math.random()) * 0.5
-			delay = lo + r * (hi - lo)
-			if res and res.isCapture then
-				delay = delay * 0.78
-			end
-			-- Occasional realistic think pause when clock is comfortable
-			if (not CONFIG.TimerFast) and (not CONFIG.TimerBlitz) and (type(myClockMs) ~= "number" or myClockMs > 40000) then
-				if math.random() < 0.14 then
-					delay = delay + 0.9 + math.random() * 1.5
-				end
-			end
+	if CONFIG.TimerFast then
+		local lo, hi = 0.26, 0.58
+		if type(myClockMs) == "number" and myClockMs > 0 and myClockMs < 12000 then
+			lo, hi = 0.12, 0.24
 		end
+		local delay = CONFIG.TimerHumanizer and randTriangular(lo, hi) or (lo + hi) * 0.5
+		if CONFIG.TimerRandomizer then
+			local spread = math.clamp(tonumber(CONFIG.TimerRandomRange) or 0, 0, 5.0) * 0.35
+			delay = delay + ((math.random() + math.random()) * 0.5 - 0.5) * spread
+		end
+		delay = math.clamp(delay, 0.12, 1.20)
+		STATE.LastDelaySec = delay
+		return delay, "Fast"
+	end
 
-		-- Watch clock & balance gap against opponent
-		if type(myClockMs) == "number" and myClockMs > 0 then
-			if myClockMs < 15000 then
-				delay = math.min(delay, CONFIG.TimerBlitz and 0.24 or 0.42)
-			elseif myClockMs < 45000 then
-				delay = math.min(delay, CONFIG.TimerBlitz and 0.34 or (CONFIG.TimerFast and 0.62 or 1.25))
-			end
-			if (not CONFIG.TimerFast) and (not CONFIG.TimerBlitz) and type(oppClockMs) == "number" and oppClockMs > 0 then
-				local leadSec = (myClockMs - oppClockMs) / 1000
-				if leadSec > 6 then
-					-- Ahead on clock: slow down naturally so gap stays close to opponent
-					local add = math.min(3.5, (leadSec - 6) * 0.12)
-					delay = delay + add * (0.65 + math.random() * 0.7)
-				elseif leadSec < -8 then
-					-- Behind on clock: play briskly to catch up
-					local factor = math.clamp(1 + (leadSec + 8) * 0.025, 0.45, 0.92)
-					delay = delay * factor
-				end
+	local lo = math.min(CONFIG.AutoDelayMin or 1.0, CONFIG.AutoDelayMax or 5.0)
+	local hi = math.max(CONFIG.AutoDelayMin or 1.0, CONFIG.AutoDelayMax or 5.0)
+	if type(myClockMs) == "number" and myClockMs > 0 and myClockMs < 12000 then
+		local d = CONFIG.TimerHumanizer and randTriangular(0.10, 0.24) or 0.16
+		STATE.LastDelaySec = d
+		return d, "Scramble"
+	end
+
+	if not CONFIG.TimerHumanizer then
+		local d = (lo + hi) * 0.5
+		if CONFIG.TimerRandomizer then
+			local spread = math.clamp(tonumber(CONFIG.TimerRandomRange) or 0, 0, 5.0)
+			d = d + (math.random() - 0.5) * spread
+		end
+		d = math.clamp(d, 0.18, 12.0)
+		STATE.LastDelaySec = d
+		return d, "Fixed"
+	end
+
+	-- Scale middlegame AutoDelayMin/Max smoothly by time control (1+0 -> 0.33x, 2+1 -> 0.67x, 3+0+ -> 1.0x)
+	local tcScale = (type(baseMs) == "number" and baseMs > 0) and math.clamp(baseMs / 180000, 0.30, 1.0) or 1.0
+	local isBullet = (type(baseMs) == "number" and baseMs > 0 and baseMs <= 120000)
+	local effLo = math.max(0.22, lo * tcScale)
+	local effHi = math.max(effLo + 0.12, hi * tcScale)
+
+	local target = randTriangular(effLo, effHi)
+	local phaseTag = "Middlegame"
+	local curPly = tonumber(ply) or 0
+	local fullMove = math.floor(curPly / 2) + 1
+	local totalPieces = countFenPieces(fen)
+	local isForcedMate = (res and res.mate ~= nil and math.abs(res.mate) <= 2)
+	local onlyOneLegal = false
+	pcall(function()
+		local b = PureChess.new(fen)
+		if #b:legalMoves() == 1 then onlyOneLegal = true end
+	end)
+	local isRecapture = (type(lastOppUci) == "string" and #lastOppUci >= 4 and res and type(res.best) == "string" and #res.best >= 4)
+		and (string.sub(lastOppUci, 3, 4) == string.sub(res.best, 3, 4))
+	local isOpening = (CONFIG.FastOpeningMoves > 0 and fullMove <= CONFIG.FastOpeningMoves)
+
+	if isForcedMate or onlyOneLegal then
+		target = randTriangular(math.min(effLo, 0.18), math.min(effHi, 0.55))
+		phaseTag = onlyOneLegal and "Forced" or "Mate Snap"
+	elseif isOpening then
+		local progress = (fullMove - 1) / math.max(1, CONFIG.FastOpeningMoves)
+		local openLo = math.min(effLo, (0.28 + progress * 0.14) * math.max(0.65, tcScale))
+		local openHi = math.min(effHi, (0.72 + progress * 0.38) * math.max(0.65, tcScale))
+		target = randTriangular(openLo, math.max(openLo + 0.08, openHi))
+		phaseTag = "Opening #" .. tostring(fullMove)
+	elseif totalPieces <= (CONFIG.EndgamePieces or 10) then
+		if totalPieces <= 6 then
+			target = randTriangular(math.min(effLo, 0.18), math.min(effHi, 0.55))
+		else
+			target = randTriangular(math.min(effLo, 0.28), math.min(effHi, 0.90))
+		end
+		phaseTag = "Endgame"
+	elseif isRecapture then
+		target = math.max(0.30, randTriangular(effLo, effHi) * 0.48)
+		phaseTag = "Recapture"
+	else
+		local mid = 0.65 * randTriangular(effLo, effHi) + 0.35 * (effLo + math.random() * math.max(0.05, effHi - effLo))
+		local pvGap = res and res.pvGapCp or nil
+		local evalSwing = (res and res.evalSwing) or 0
+		local isQuietSharp = (not (res and res.isCapture)) and ((pvGap ~= nil and pvGap >= 55 and pvGap <= 280) or evalSwing >= 140)
+		local isCalm = (pvGap ~= nil and pvGap <= 18 and evalSwing < 55)
+		if isQuietSharp then
+			target = math.min(effHi + 2.4 * tcScale, mid * randTriangular(1.22, 1.60))
+			phaseTag = "Deep Think"
+		elseif isCalm then
+			target = math.max(effLo * 0.72, mid * randTriangular(0.68, 0.92))
+			phaseTag = "Calm Mid"
+		else
+			target = mid
+			phaseTag = "Middlegame"
+		end
+	end
+
+	-- Monotonic clock safety cap
+	local safetyCap = 12.0
+	if type(myClockMs) == "number" and myClockMs > 0 then
+		local secLeft = myClockMs / 1000
+		if secLeft < 12 then
+			safetyCap = 0.24
+		elseif secLeft < 15 then
+			safetyCap = 0.32
+		elseif secLeft < 30 then
+			safetyCap = math.clamp(secLeft * 0.028, 0.32, 0.85)
+		elseif secLeft < 120 then
+			safetyCap = math.max(0.85, secLeft * 0.04)
+		end
+		target = math.min(target, safetyCap)
+	end
+
+	-- Max Clock Lead Cap (keeps remaining clock naturally balanced vs opponent)
+	local leadCap = CONFIG.MaxClockLead or 30
+	if leadCap > 0
+		and type(myClockMs) == "number" and myClockMs > 0
+		and type(oppClockMs) == "number" and oppClockMs > 0
+		and not isBullet
+		and not onlyOneLegal
+		and not isRecapture
+		and not isOpening
+		and not isForcedMate
+	then
+		local mySec = myClockMs / 1000
+		local oppSec = oppClockMs / 1000
+		local leadSec = mySec - oppSec
+		if leadSec > 0 and mySec >= 42 then
+			local safeBleedBudget = math.max(0, mySec - 35)
+			local maxThink = math.min(12.0, safeBleedBudget, safetyCap * 2.5)
+			local cushionStart = math.max(1, leadCap - 7)
+			if leadSec > leadCap then
+				local excess = leadSec - leadCap
+				local bleed = excess * randTriangular(0.55, 0.90) + randTriangular(0.4, 1.8)
+				target = math.min(maxThink, math.max(target + bleed * 0.55, bleed))
+				phaseTag = string.format("Lead +%ds", math.floor(leadSec + 0.5))
+			elseif leadSec >= cushionStart and mySec >= 55 then
+				local span = math.max(1, leadCap - cushionStart)
+				local closeness = math.clamp((leadSec - cushionStart) / span, 0, 1)
+				target = math.min(maxThink, target + closeness * randTriangular(0.5, 1.9))
 			end
 		end
-	else
-		delay = (lo + hi) * 0.5
 	end
 
 	if CONFIG.TimerRandomizer then
 		local spread = math.clamp(tonumber(CONFIG.TimerRandomRange) or 0, 0, 5.0)
-		local scale = CONFIG.TimerBlitz and 0.30 or (CONFIG.TimerFast and 0.50 or 1.0)
-		local sample = CONFIG.TimerHumanizer and ((math.random() + math.random()) * 0.5) or math.random()
-		delay = delay + (sample - 0.5) * spread * scale
+		local sample = (math.random() + math.random()) * 0.5
+		target = target + (sample - 0.5) * spread
 	end
 
 	-- Anti-repeat: never land on virtually the exact same timing twice in a row
-	if CONFIG.TimerHumanizer and STATE.LastDelaySec > 0 and math.abs(delay - STATE.LastDelaySec) < 0.09 then
-		local nudge = (math.random() < 0.5 and -1 or 1) * (0.11 + math.random() * 0.18)
-		delay = delay + nudge
+	if STATE.LastDelaySec > 0 and math.abs(target - STATE.LastDelaySec) < 0.11 then
+		target = target + (math.random() < 0.5 and -1 or 1) * (0.14 + math.random() * 0.22)
 	end
 
-	delay = math.clamp(delay, CONFIG.TimerBlitz and 0.12 or 0.18, 12.0)
-	STATE.LastDelaySec = delay
-	return delay
+	target = math.clamp(target, 0.16, 12.0)
+	STATE.LastDelaySec = target
+	return target, phaseTag
 end
 
 -- Real ChessBox hand hover & piece-lift habit (safe, always restores local piece CFrame)
@@ -2953,7 +3203,7 @@ local function executeMoveViaApi(fromSq, toSq, promo)
 	return true
 end
 
-local function scheduleAutoPlay(st, fen, res, myClockMs, oppClockMs)
+local function scheduleAutoPlay(st, fen, res, myClockMs, oppClockMs, baseMs, lastOppUci)
 	if not CONFIG.AutoPlay or not CONFIG.Enabled then return end
 	if CONFIG.PauseOnBlur and not STATE.WindowFocused then return end
 	if not res or not res.fromSq or not res.toSq then return end
@@ -2967,9 +3217,12 @@ local function scheduleAutoPlay(st, fen, res, myClockMs, oppClockMs)
 	STATE.AutoPending = true
 	STATE.AutoGen = STATE.AutoGen + 1
 	local myGen = STATE.AutoGen
-	local waitSec = computeAutoDelay(fen, res, myClockMs, oppClockMs)
+	local targetTotal, phaseTag = computeAutoDelay(fen, res, myClockMs, oppClockMs, baseMs, st.ply, lastOppUci)
+	local spentSec = (tonumber(res.ms) or 0) / 1000
+	local waitSec = math.max((CONFIG.TimerBlitz or (type(myClockMs) == "number" and myClockMs < 12000)) and 0.05 or 0.12, targetTotal - spentSec)
 	STATE.AutoPendingAt = os.clock()
 	STATE.AutoExpectedWait = waitSec
+	STATE.AutoPhaseTag = phaseTag or ""
 	local searchedPly = st.ply
 	local tableObj = STATE.Tables and STATE.Tables[st.id] or nil
 	local tableId = st.id
@@ -2978,24 +3231,25 @@ local function scheduleAutoPlay(st, fen, res, myClockMs, oppClockMs)
 	task.spawn(function()
 		local t0 = os.clock()
 		local deadline = t0 + waitSec
-		local useHold = CONFIG.TimerHumanizer and (not CONFIG.TimerBlitz) and waitSec >= 0.48
+		-- Glitch-free 3D hand hover ONLY: never call PivotTo/restorePiece on the piece model
+		-- (ChessBox animates the piece natively on Board2DApi:Invoke("move")).
+		-- Never send carrySq/holding=true so server replication can't conflict with the move animation.
+		local useHover = CONFIG.TimerHumanizer and (not CONFIG.TimerBlitz) and waitSec >= 0.45
 			and tableObj ~= nil and tableObj.board ~= nil and tableObj.board.Parent ~= nil
 			and type(tableObj.sq) == "number" and type(tableObj.pieces) == "table"
-		local holdDur = useHold and math.clamp(waitSec * (0.38 + math.random() * 0.22), 0.26, 0.95) or 0
-		local holdStartAt = deadline - holdDur
-		local glideDur = math.min(0.24, holdDur * 0.45)
-		local glideStartAt = deadline - glideDur
+		local handRem = useHover and getHandRemote() or nil
+		local leadArrive = 0.10 -- aim hand over toSq slightly before invoking move to offset ping
+		local hoverTotal = useHover and math.clamp(waitSec * 0.55, 0.28, 0.72) or 0
+		local moveHandAt = deadline - hoverTotal
+		local glideHandAt = deadline - math.min(0.24, hoverTotal * 0.48) - leadArrive
 		local lastHandSend = 0
-		local liftedPiece = nil
-		local baseFromCF = nil
-		local handRem = useHold and getHandRemote() or nil
-		local upVec = (tableObj and tableObj.board) and tableObj.board.CFrame.UpVector or Vector3.new(0, 1, 0)
 		local swaySeed = math.random() * 100
+		local sentToDest = false
 
-		-- Optional decoy hover square (45% chance when thinking > 1.15s)
+		-- Optional decoy hover square (40% chance when thinking >= 1.35s)
 		local decoySq = nil
 		local decoyUntil = 0
-		if useHold and waitSec >= 1.15 and math.random() < 0.45 then
+		if handRem and waitSec >= 1.35 and math.random() < 0.40 then
 			local mySign = st.color or 1
 			local cands = {}
 			for sq, p in pairs(tableObj.pieces) do
@@ -3005,79 +3259,62 @@ local function scheduleAutoPlay(st, fen, res, myClockMs, oppClockMs)
 			end
 			if #cands > 0 then
 				decoySq = cands[math.random(1, #cands)]
-				decoyUntil = t0 + (holdStartAt - t0) * (0.55 + math.random() * 0.35)
+				decoyUntil = t0 + math.max(0.2, (moveHandAt - t0) * (0.55 + math.random() * 0.30))
 			end
 		end
 
-		local function restorePiece()
-			if liftedPiece and liftedPiece.model and liftedPiece.model.Parent and baseFromCF then
-				pcall(function() liftedPiece.model:PivotTo(baseFromCF) end)
-			end
-			liftedPiece = nil
-		end
-
-		local function sendHand(pos, carrySq, holding)
+		local function sendHandHover(pos)
 			if not handRem then return end
 			local nowH = os.clock()
-			if nowH - lastHandSend < 0.075 then return end
+			if nowH - lastHandSend < 0.08 then return end
 			lastHandSend = nowH
-			pcall(handRem.FireServer, handRem, tableId, pos, carrySq, holding)
+			pcall(handRem.FireServer, handRem, tableId, pos, 0, false)
 		end
 
 		while os.clock() < deadline do
 			if (not STATE.Alive) or (not CONFIG.Enabled) or (not CONFIG.AutoPlay) or STATE.AutoGen ~= myGen then
-				restorePiece()
 				STATE.AutoPending = false
 				if STATE.LastAutoKey == key then STATE.LastAutoKey = "" end
 				return
 			end
 			if CONFIG.PauseOnBlur and not STATE.WindowFocused then
-				restorePiece()
 				STATE.AutoPending = false
 				if STATE.LastAutoKey == key then STATE.LastAutoKey = "" end
 				return
 			end
 
-			if useHold and tableObj.board and tableObj.board.Parent then
+			if handRem and tableObj.board and tableObj.board.Parent then
 				local now = os.clock()
-				if now >= holdStartAt then
-					if not liftedPiece then
-						local pEntry = tableObj.pieces[fromSq]
-						if type(pEntry) == "table" and pEntry.model and pEntry.model.Parent then
-							liftedPiece = pEntry
-							baseFromCF = tableSquareCFrame(tableObj, fromSq, pEntry.code, 0)
-						end
+				if now >= moveHandAt then
+					local fromPos = tableSquareCFrame(tableObj, fromSq, st.color, 0.34).Position
+					local toPos = tableSquareCFrame(tableObj, toSq, st.color, 0.32).Position
+					if now >= glideHandAt then
+						local dur = math.max(0.06, (deadline - leadArrive) - glideHandAt)
+						local g = math.clamp((now - glideHandAt) / dur, 0, 1)
+						g = g * g * (3 - 2 * g)
+						local arcY = math.sin(g * math.pi) * 0.22
+						local pos = fromPos:Lerp(toPos, g) + tableObj.board.CFrame.UpVector * arcY
+						sendHandHover(pos)
+						if g >= 0.99 then sentToDest = true end
+					else
+						local sway = Vector3.new(
+							math.sin((now + swaySeed) * 3.1) * 0.02,
+							math.sin((now + swaySeed) * 2.2) * 0.03,
+							math.cos((now + swaySeed) * 2.4) * 0.02
+						)
+						sendHandHover(fromPos + sway)
 					end
-					if liftedPiece and liftedPiece.model and liftedPiece.model.Parent then
-						local holdProgress = math.clamp((now - holdStartAt) / math.max(holdDur, 0.05), 0, 1)
-						local liftAmt = 0.30 + math.sin(holdProgress * math.pi) * 0.14
-						local curCF
-						if now >= glideStartAt and glideDur > 0.02 then
-							local g = math.clamp((now - glideStartAt) / glideDur, 0, 1)
-							g = g * g * (3 - 2 * g) -- smoothstep
-							local toCF = tableSquareCFrame(tableObj, toSq, liftedPiece.code, 0)
-							local arcY = math.sin(g * math.pi) * 0.42
-							curCF = baseFromCF:Lerp(toCF, g) + upVec * arcY
-						else
-							local swayX = math.sin((now + swaySeed) * 3.1) * 0.025
-							local swayZ = math.cos((now + swaySeed) * 2.4) * 0.025
-							curCF = baseFromCF + upVec * liftAmt + Vector3.new(swayX, 0, swayZ)
-						end
-						pcall(function() liftedPiece.model:PivotTo(curCF) end)
-						sendHand(curCF.Position + upVec * 0.28, fromSq, true)
-					end
-				elseif decoySq and now >= t0 + 0.15 and now < decoyUntil then
-					local dCF = tableSquareCFrame(tableObj, decoySq, st.color, 0.34)
-					sendHand(dCF.Position, 0, false)
+				elseif decoySq and now >= t0 + 0.18 and now < decoyUntil then
+					local dPos = tableSquareCFrame(tableObj, decoySq, st.color, 0.36).Position
+					sendHandHover(dPos)
 				end
 			end
 			task.wait(0.03)
 		end
 
-		restorePiece()
-		if handRem and tableObj and tableObj.board and tableObj.board.Parent then
-			local endCF = tableSquareCFrame(tableObj, toSq, st.color, 0.30)
-			pcall(handRem.FireServer, handRem, tableId, endCF.Position, 0, false)
+		if handRem and (not sentToDest) and tableObj and tableObj.board and tableObj.board.Parent then
+			local endPos = tableSquareCFrame(tableObj, toSq, st.color, 0.30).Position
+			pcall(handRem.FireServer, handRem, tableId, endPos, 0, false)
 		end
 
 		STATE.AutoPending = false
@@ -3136,7 +3373,7 @@ if Library then
 			Footer = "ChessBox [UPD 3] · SF19 Full",
 			FooterLeft = "BeverlyHub",
 			FooterRight = "v" .. HUB_VERSION,
-			Size = UDim2.fromOffset(490, 395),
+			Size = UDim2.fromOffset(490, 425),
 			Center = true,
 			ToggleKeybind = Enum.KeyCode.RightShift,
 		})
@@ -3171,7 +3408,7 @@ if Library then
 		})
 		LeftBox:AddDropdown("CB_PlayStyle", {
 			Values = { "Full", "SuperGM", "GM", "Master" },
-			Default = 1,
+			Default = 3,
 			Text = "Strength",
 			Callback = function(v) CONFIG.PlayStyle = v; triggerRecalc() end,
 		})
@@ -3203,10 +3440,10 @@ if Library then
 		})
 		RightBox:AddSlider("CB_Delay", {
 			Text = "Auto Delay (s)",
-			Default = 0.65, Min = 0.2, Max = 5.0, Rounding = 2,
+			Default = 2.5, Min = 0.4, Max = 5.0, Rounding = 2,
 			Callback = function(v)
-				CONFIG.AutoDelayMin = math.max(0.18, v * 0.65)
-				CONFIG.AutoDelayMax = math.max(0.25, v * 1.35)
+				CONFIG.AutoDelayMin = math.max(0.35, v * 0.40)
+				CONFIG.AutoDelayMax = math.max(CONFIG.AutoDelayMin + 0.5, v * 2.0)
 			end,
 		})
 		RightBox:AddToggle("CB_PauseBlur", {
@@ -3258,6 +3495,20 @@ if Library then
 				end
 			end,
 		})
+		TimerBox:AddToggle("CB_Premove", {
+			Text = "Premove (Aggro)",
+			Default = CONFIG.AggressivePremove,
+			Callback = function(v)
+				CONFIG.AggressivePremove = v
+				STATE.PremoveKey = ""
+				STATE.PremoveGen = STATE.PremoveGen + 1
+				if not v then
+					STATE.PremoveQueued = nil
+					local api = STATE.Api
+					if api and api.Parent then pcall(api.Invoke, api, "cancelPremove") end
+				end
+			end,
+		})
 	end)
 end
 
@@ -3274,6 +3525,164 @@ end))
 local lastPollAt = 0
 local lastFen = ""
 local lastExact = false
+
+local function cancelQueuedPremove()
+	STATE.PremoveQueued = nil
+	local api = STATE.Api
+	if api and api.Parent then
+		pcall(api.Invoke, api, "cancelPremove")
+	end
+end
+
+-- Check whether playing fromSq -> toSq on `oppBoard` (if opponent ignores ponder!) leaves the piece hanging
+local function isPremoveSafeOnAltBoard(curFen, fromSq, toSq, myColor)
+	local ok, safe = pcall(function()
+		local b = PureChess.new(curFen)
+		-- Flip side to test our piece's safety if opponent plays a neutral/unrelated move
+		b.side = myColor
+		b.ep = 0
+		b:computeHash()
+		local legal = b:legalMoves()
+		local match = nil
+		for _, m in ipairs(legal) do
+			if PureChess.algToIndex64(string.sub(PureChess.moveToUci(m), 1, 2)) == fromSq
+				and PureChess.algToIndex64(string.sub(PureChess.moveToUci(m), 3, 4)) == toSq
+			then
+				match = m
+				break
+			end
+		end
+		if not match then return false end
+		local pcVal = { [1]=1, [2]=3, [3]=3, [4]=5, [5]=9, [6]=99 }
+		local from120 = PureChess.algToSq(PureChess.index64ToAlg(fromSq))
+		local to120 = PureChess.algToSq(PureChess.index64ToAlg(toSq))
+		local myPc = math.abs(b.board[from120] or 0)
+		local capPc = math.abs(b.board[to120] or 0)
+		b:makeMove(match)
+		if b:isAttacked(to120, -myColor) then
+			-- Allow only if capturing >= our piece value (equal/winning trade)
+			if (pcVal[capPc] or 0) < (pcVal[myPc] or 0) then
+				-- Also verify square isn't defended? Even defended, hanging Q to pawn is bad
+				if myPc >= 4 or (pcVal[myPc] or 0) > (pcVal[capPc] or 0) then
+					return false
+				end
+			end
+		end
+		return true
+	end)
+	return ok and safe == true
+end
+
+local function scheduleAdaptivePremove(st, t, myGen)
+	if not (CONFIG.AutoPlay and CONFIG.AggressivePremove and CONFIG.Enabled) then return end
+	if LocalPlayer:GetAttribute("SetPremove") == false then return end
+	if st.turn == st.color or st.status ~= "playing" then return end
+	if CONFIG.PauseOnBlur and not STATE.WindowFocused then return end
+
+	local pmKey = tostring(st.id) .. "|" .. tostring(st.ply)
+	if STATE.PremoveKey == pmKey then return end
+	STATE.PremoveKey = pmKey
+	STATE.PremoveGen = STATE.PremoveGen + 1
+	local pGen = STATE.PremoveGen
+
+	local curFen = buildExactPosition(st, t)
+	local d = (t and type(t.data) == "table") and t.data or st
+	local myClockMs = getLiveClockMs(d, st.color)
+	local oppClockMs = getLiveClockMs(d, -st.color)
+	local lastRes = STATE.LastMyTurnResult
+	if lastRes and (lastRes.tableId ~= st.id or lastRes.ply ~= (st.ply - 1)) then
+		lastRes = nil
+	end
+	local timeUrgent = CONFIG.TimerBlitz or CONFIG.TimerFast
+		or (type(myClockMs) == "number" and myClockMs > 0 and myClockMs < 25000)
+
+	task.spawn(function()
+		local function aborted()
+			return (not STATE.Alive) or (not CONFIG.Enabled) or (not CONFIG.AutoPlay)
+				or (not CONFIG.AggressivePremove) or STATE.PremoveGen ~= pGen or STATE.SearchGen ~= myGen
+		end
+
+		local ponderUci = lastRes and (lastRes.ponder or (lastRes.pv and lastRes.pv[2])) or nil
+		local oppBoard = nil
+		local oppForced = false
+		pcall(function()
+			oppBoard = PureChess.new(curFen)
+			oppForced = (#oppBoard:legalMoves() == 1)
+		end)
+		if not oppBoard or aborted() then return end
+
+		-- If no ponder cached from our last move, predict opponent's best reply quickly
+		if not ponderUci or not oppBoard:moveFromUci(ponderUci) then
+			if oppForced then
+				local l = oppBoard:legalMoves()
+				ponderUci = PureChess.moveToUci(l[1])
+			else
+				local pRes = solvePosition(curFen, {}, myGen, oppClockMs, false)
+				if pRes and pRes.best and oppBoard:moveFromUci(pRes.best) then
+					ponderUci = pRes.best
+				end
+			end
+		end
+		if aborted() or not ponderUci then return end
+		local oppMove = oppBoard:moveFromUci(ponderUci)
+		if not oppMove then return end
+
+		oppBoard:makeMove(oppMove)
+		local afterFen = oppBoard:getFen()
+
+		-- Candidate follow-up: reuse pv[3] if legal, otherwise run a fast search on afterFen
+		local candRes = nil
+		local pv3 = lastRes and lastRes.pv and lastRes.pv[3] or nil
+		if pv3 and #pv3 >= 4 then
+			candRes = enrichMoveInfo(afterFen, {
+				best = pv3,
+				evalCp = lastRes.evalCp or 0,
+				mate = lastRes.mate,
+				depth = lastRes.depth or 0,
+				source = "PV",
+				engineKind = "gm",
+			})
+		end
+		if not candRes and not aborted() then
+			candRes = solvePosition(afterFen, {}, myGen, myClockMs, false)
+		end
+		if aborted() or not candRes or not candRes.fromSq or not candRes.toSq then return end
+
+		-- Adaptive safety check:
+		-- If opponent is forced (#legal==1) -> always queue premove!
+		-- Otherwise allow if safe on current board, OR urgent clock/blitz/fast with non-mate danger.
+		local safeAlt = isPremoveSafeOnAltBoard(curFen, candRes.fromSq, candRes.toSq, st.color)
+		local mateDanger = (candRes.mate and candRes.mate < 0)
+		local allow = oppForced or (safeAlt and not mateDanger) or (timeUrgent and not mateDanger)
+		if not allow then
+			return
+		end
+
+		local curSt = getActiveMatchState()
+		if not curSt or curSt.status ~= "playing" or curSt.turn == curSt.color or curSt.ply ~= st.ply then
+			return
+		end
+		if aborted() then return end
+
+		local api = STATE.Api
+		if api and api.Parent then
+			local promoArg = (candRes.promo and candRes.promo > 0) and candRes.promo or nil
+			local ok, invoked = pcall(api.Invoke, api, "move", candRes.fromSq, candRes.toSq, promoArg)
+			if ok and invoked ~= false then
+				STATE.PremoveQueued = {
+					fromSq = candRes.fromSq,
+					toSq = candRes.toSq,
+					promo = candRes.promo,
+					uci = candRes.best,
+					san = candRes.san,
+					ply = st.ply,
+					reason = oppForced and "forced" or (safeAlt and "safe" or "aggro"),
+				}
+				STATE.PremoveQueuedAt = os.clock()
+			end
+		end
+	end)
+end
 
 trackConn(RunService.Heartbeat:Connect(function()
 	if not STATE.Alive then return end
@@ -3299,6 +3708,12 @@ trackConn(RunService.Heartbeat:Connect(function()
 		board2DProxy.Visible = false
 		evalBar.Visible = false
 		STATE.LastKey = ""
+		STATE.PremoveKey = ""
+		STATE.PremoveQueued = nil
+		STATE.LastMyTurnResult = nil
+		STATE.LastEvalCp = nil
+		STATE.LastOppUci = nil
+		STATE.AutoPhaseTag = ""
 		STATE.CurrentResult = nil
 		STATE.ActiveEngine = "Ready"
 		STATE.ActiveEngineKind = "idle"
@@ -3321,10 +3736,16 @@ trackConn(RunService.Heartbeat:Connect(function()
 		STATE.SearchGen = STATE.SearchGen + 1
 		local myGen = STATE.SearchGen
 
+		if isMyTurn then
+			STATE.PremoveQueued = nil
+			STATE.PremoveGen = STATE.PremoveGen + 1
+		end
+
 		if CONFIG.OnlyMyTurn and not isMyTurn then
 			STATE.Searching = false
 			STATE.ActiveEngine = "Waiting opponent..."
 			STATE.ActiveEngineKind = "idle"
+			scheduleAdaptivePremove(st, t, myGen)
 		else
 			local fen, recentUcis, exact = buildExactPosition(st, t)
 			lastFen = fen
@@ -3332,6 +3753,10 @@ trackConn(RunService.Heartbeat:Connect(function()
 			local d = (t and type(t.data) == "table") and t.data or st
 			local myClockMs = getLiveClockMs(d, st.color)
 			local oppClockMs = getLiveClockMs(d, -st.color)
+			local baseSec = type(d.clock) == "table" and tonumber(d.clock.base) or nil
+			local baseMs = baseSec and math.floor(baseSec * 1000 + 0.5) or nil
+			local lastOppUci = (isMyTurn and type(recentUcis) == "table" and #recentUcis > 0) and recentUcis[#recentUcis] or nil
+			STATE.LastOppUci = lastOppUci
 
 			STATE.Searching = true
 			STATE.SearchStartedAt = now
@@ -3339,19 +3764,33 @@ trackConn(RunService.Heartbeat:Connect(function()
 			STATE.ActiveEngineKind = "idle"
 
 			task.spawn(function()
-				local res = solvePosition(fen, recentUcis, myGen, myClockMs)
+				local res = solvePosition(fen, recentUcis, myGen, myClockMs, isMyTurn)
 				if (not STATE.Alive) or STATE.SearchGen ~= myGen then return end
 				STATE.Searching = false
 				if res then
+					local rawTopCp = (type(res.lines) == "table" and res.lines[1] and res.lines[1].evalCp) or res.evalCp
+					res.evalSwing = (STATE.LastEvalCp ~= nil and rawTopCp ~= nil) and math.abs(rawTopCp - STATE.LastEvalCp) or 0
+					if rawTopCp ~= nil then STATE.LastEvalCp = rawTopCp end
+
 					STATE.CurrentResult = res
-					-- Convert eval to White's perspective for Eval Bar
-					local sign = (st.turn == -1) and -1 or 1
-					STATE.EvalWhiteCp = (res.evalCp or 0) * sign
-					STATE.EvalMate = res.mate and (res.mate * sign) or nil
-					STATE.ActiveEngine = res.engineName or res.source or "Engine"
+					if isMyTurn then
+						STATE.LastMyTurnResult = {
+							tableId = st.id,
+							ply = st.ply,
+							ponder = res.ponder,
+							pv = res.pv,
+							evalCp = res.evalCp,
+							mate = res.mate,
+							depth = res.depth,
+						}
+					end
+					-- All engines (VPS SF19, stockfish.online, PureChess) return White-perspective evalCp
+					STATE.EvalWhiteCp = res.evalCp or 0
+					STATE.EvalMate = res.mate
+					STATE.ActiveEngine = res.engineLabel or res.engineName or res.source or "Engine"
 					STATE.ActiveEngineKind = res.engineKind or "idle"
 					updateEvalVisual(STATE.EvalWhiteCp, STATE.EvalMate, st.color == -1)
-					scheduleAutoPlay(st, fen, res, myClockMs, oppClockMs)
+					scheduleAutoPlay(st, fen, res, myClockMs, oppClockMs, baseMs, lastOppUci)
 				else
 					STATE.ActiveEngine = "No move"
 					STATE.ActiveEngineKind = "idle"
@@ -3360,25 +3799,50 @@ trackConn(RunService.Heartbeat:Connect(function()
 		end
 	end
 
+	-- Also allow toggling Aggressive Premove ON mid-opponent-turn
+	if (not isMyTurn) and CONFIG.AutoPlay and CONFIG.AggressivePremove and (not STATE.PremoveQueued) and STATE.PremoveKey ~= (tostring(st.id) .. "|" .. tostring(st.ply)) then
+		scheduleAdaptivePremove(st, t, STATE.SearchGen)
+	end
+
+	-- Adaptive timeout safety: cancel non-forced risky premove if opponent thinks > 2.5s
+	if (not isMyTurn) and STATE.PremoveQueued and STATE.PremoveQueued.reason == "aggro" then
+		if now - STATE.PremoveQueuedAt > 2.5 then
+			local dNow = (t and type(t.data) == "table") and t.data or st
+			local myClk = getLiveClockMs(dNow, st.color)
+			if not CONFIG.TimerBlitz and (type(myClk) ~= "number" or myClk > 25000) then
+				cancelQueuedPremove()
+			end
+		end
+	end
+
 	-- Update HUD & Eval Bar + ensure Auto Play triggers even when toggled ON mid-turn
 	local res = STATE.CurrentResult
 	if CONFIG.AutoPlay and isMyTurn and res and (not STATE.AutoPending) and (not STATE.Searching) then
 		local dCur = (t and type(t.data) == "table") and t.data or st
-		scheduleAutoPlay(st, lastFen, res, getLiveClockMs(dCur, st.color), getLiveClockMs(dCur, -st.color))
+		local bSec = type(dCur.clock) == "table" and tonumber(dCur.clock.base) or nil
+		local bMs = bSec and math.floor(bSec * 1000 + 0.5) or nil
+		scheduleAutoPlay(st, lastFen, res, getLiveClockMs(dCur, st.color), getLiveClockMs(dCur, -st.color), bMs, STATE.LastOppUci)
 	end
-	local accent = resolveAccentColor(res)
+	local pm = (not isMyTurn) and STATE.PremoveQueued or nil
+	local accent = pm and Color3.fromRGB(190, 120, 255) or resolveAccentColor(res)
 	hudStrip.BackgroundColor3 = accent
 	local sideLbl = (st.color == -1) and "Black" or "White"
-	if STATE.Searching then
+	if pm then
+		hudTitle.Text = string.format("PM: %s (%s)", pm.san or pm.uci, pm.reason or "aggro")
+		hudSub.Text = string.format("%s · %s · Premove queued", sideLbl, getTimerModeLabel())
+	elseif STATE.Searching then
 		hudTitle.Text = string.format("ChessBlox · %s · Thinking...", sideLbl)
 		hudSub.Text = string.format("Table %s · Ply %d · %s", tostring(st.id), tonumber(st.ply) or 0, lastExact and "SAN FEN" or "Board FEN")
 	elseif res then
 		local blurNote = (CONFIG.AutoPlay and CONFIG.PauseOnBlur and not STATE.WindowFocused) and " [PAUSED BLUR]" or ""
-		hudTitle.Text = string.format("%s · %s (d%d · %dms)%s", res.san or res.best, res.source or "?", res.depth or 0, res.ms or 0, blurNote)
-		local extra = STATE.AutoPending and string.format("Auto %.1fs", math.max(0, STATE.AutoExpectedWait - (now - STATE.AutoPendingAt)))
+		local pvTag = (res.gmRank and res.gmRank > 1) and string.format(" PV%d -%dcp", res.gmRank, res.gmLossCp or 0) or ""
+		hudTitle.Text = string.format("%s · %s%s (d%d · %dms)%s", res.san or res.best, res.source or "?", pvTag, res.depth or 0, res.ms or 0, blurNote)
+		local pLabel = (STATE.AutoPhaseTag and STATE.AutoPhaseTag ~= "") and (STATE.AutoPhaseTag .. " ") or ""
+		local extra = STATE.AutoPending and string.format("%s%.1fs", pLabel, math.max(0, STATE.AutoExpectedWait - (now - STATE.AutoPendingAt)))
 			or (CONFIG.AutoPlay and "Auto ON" or "Manual")
 		local rTag = CONFIG.TimerRandomizer and string.format("±%.1f", (tonumber(CONFIG.TimerRandomRange) or 0) * 0.5) or ""
-		hudSub.Text = string.format("%s · %s · %s%s · %s", sideLbl, extra, getTimerModeLabel(), rTag, CONFIG.PlayStyle)
+		local pmTag = CONFIG.AggressivePremove and " · PM" or ""
+		hudSub.Text = string.format("%s · %s · %s%s%s · %s", sideLbl, extra, getTimerModeLabel(), rTag, pmTag, CONFIG.PlayStyle)
 	else
 		hudTitle.Text = string.format("ChessBlox · %s · Waiting", sideLbl)
 		hudSub.Text = string.format("Table %s · Ply %d", tostring(st.id), tonumber(st.ply) or 0)
@@ -3386,7 +3850,8 @@ trackConn(RunService.Heartbeat:Connect(function()
 
 	evalBar.Visible = CONFIG.ShowEvalBar
 
-	local showMove = res ~= nil and (not CONFIG.OnlyMyTurn or isMyTurn)
+	local drawRes = (res ~= nil and (not CONFIG.OnlyMyTurn or isMyTurn)) and res or (pm and { fromSq = pm.fromSq, toSq = pm.toSq } or nil)
+	local showMove = drawRes ~= nil
 	local flipped = (st.color == -1)
 
 	-- 2D Board overlay
@@ -3399,7 +3864,7 @@ trackConn(RunService.Heartbeat:Connect(function()
 		board2DProxy.Position = UDim2.fromOffset(p.X, p.Y)
 		board2DProxy.Size = UDim2.fromOffset(sz.X, sz.Y)
 		board2DProxy.Visible = true
-		drawOverlay(ov2D, "2d", flipped, res, accent, sz.X)
+		drawOverlay(ov2D, "2d", flipped, drawRes, accent, sz.X)
 	else
 		board2DProxy.Visible = false
 		hideOverlay(ov2D)
@@ -3416,7 +3881,7 @@ trackConn(RunService.Heartbeat:Connect(function()
 		end
 		ov3D.root.Size = UDim2.fromScale(1, 1)
 		surf3D.Enabled = true
-		drawOverlay(ov3D, "3d", false, res, accent, 512)
+		drawOverlay(ov3D, "3d", false, drawRes, accent, 512)
 	else
 		surf3D.Enabled = false
 		hideOverlay(ov3D)
@@ -3457,6 +3922,8 @@ globalEnv.ChessBlox = {
 			timerMode = getTimerModeLabel(),
 			randomizer = CONFIG.TimerRandomizer,
 			randomRange = CONFIG.TimerRandomRange,
+			aggressivePremove = CONFIG.AggressivePremove,
+			premoveQueued = STATE.PremoveQueued and STATE.PremoveQueued.san or nil,
 			searching = STATE.Searching,
 			best = STATE.CurrentResult and STATE.CurrentResult.best or nil,
 			san = STATE.CurrentResult and STATE.CurrentResult.san or nil,
@@ -3472,6 +3939,15 @@ globalEnv.ChessBlox = {
 			STATE.AutoPending = false
 		end
 		return CONFIG.AutoPlay
+	end,
+	SetPremove = function(on)
+		CONFIG.AggressivePremove = (on == true)
+		STATE.PremoveKey = ""
+		STATE.PremoveGen = STATE.PremoveGen + 1
+		if not CONFIG.AggressivePremove then
+			cancelQueuedPremove()
+		end
+		return CONFIG.AggressivePremove
 	end,
 	Recalc = function()
 		STATE.LastKey = ""
