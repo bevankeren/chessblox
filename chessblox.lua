@@ -56,6 +56,11 @@ local CONFIG = {
 	AutoPlay = false,
 	AutoDelayMin = 0.35,
 	AutoDelayMax = 1.0,
+	TimerHumanizer = true,
+	TimerRandomizer = true,
+	TimerRandomRange = 0.8, -- seconds total spread (±0.5 * range)
+	TimerFast = false,
+	TimerBlitz = false,
 	SmartDelay = true,
 	FastOpeningMoves = 5,
 	EndgamePieces = 10,
@@ -84,6 +89,7 @@ local STATE = {
 	AutoPendingAt = 0,
 	AutoExpectedWait = 0,
 	AutoRetryAfter = 0,
+	LastDelaySec = -1,
 	WindowFocused = true,
 	VpsFailStreak = 0,
 	VpsCooldownUntil = 0,
@@ -2189,7 +2195,7 @@ local function solvePosition(fen, recentUcis, gen, myClockMs)
 	local mode = CONFIG.EngineMode
 	local depth = math.clamp(CONFIG.StockfishDepth or 15, 8, 18)
 	local multipv = (CONFIG.PlayStyle == "Full") and 1 or 3
-	local lowClock = (type(myClockMs) == "number" and myClockMs > 0 and myClockMs < 15000)
+	local lowClock = (type(myClockMs) == "number" and myClockMs > 0 and myClockMs < 15000) or CONFIG.TimerBlitz or CONFIG.TimerFast
 	local res = nil
 
 	if mode == "LocalWS" then
@@ -2824,39 +2830,111 @@ end
 -- ============================================================================
 -- 6. SAFE NATIVE AUTO PLAY (via Board2DApi:Invoke("move", from, to, promo))
 -- ============================================================================
+local function getTimerModeLabel()
+	if CONFIG.TimerBlitz then return "BLITZ" end
+	if CONFIG.TimerFast then return "FAST" end
+	if CONFIG.TimerHumanizer then return "HUMAN" end
+	return "FIXED"
+end
+
 local function computeAutoDelay(fen, res, myClockMs, oppClockMs)
-	local lo = math.min(CONFIG.AutoDelayMin, CONFIG.AutoDelayMax)
-	local hi = math.max(CONFIG.AutoDelayMin, CONFIG.AutoDelayMax)
-	if not CONFIG.SmartDelay then
-		return lo + math.random() * (hi - lo)
-	end
-	local fullmove = tonumber(string.match(fen or "", "%s+(%d+)$")) or 1
-	local pieces = countFenPieces(fen)
-	local delay
-	if fullmove <= CONFIG.FastOpeningMoves then
-		delay = lo * 0.45 + math.random() * (lo * 0.65)
-	elseif pieces <= CONFIG.EndgamePieces then
-		delay = lo * 0.4 + math.random() * (lo * 0.6)
+	local lo, hi
+	if CONFIG.TimerBlitz then
+		lo, hi = 0.16, 0.34
+	elseif CONFIG.TimerFast then
+		lo, hi = 0.28, 0.60
 	else
-		-- Triangular-like human feel
-		local r = (math.random() + math.random()) * 0.5
-		delay = lo + r * (hi - lo)
-		if res and res.isCapture then delay = delay * 0.8 end
+		lo = math.min(CONFIG.AutoDelayMin, CONFIG.AutoDelayMax)
+		hi = math.max(CONFIG.AutoDelayMin, CONFIG.AutoDelayMax)
 	end
-	if type(myClockMs) == "number" and myClockMs > 0 then
-		if myClockMs < 15000 then
-			delay = math.min(delay, 0.45)
-		elseif myClockMs < 45000 then
-			delay = math.min(delay, 1.35)
-		end
-		if type(oppClockMs) == "number" and CONFIG.MaxClockLead > 0 then
-			local leadSec = (myClockMs - oppClockMs) / 1000
-			if leadSec > CONFIG.MaxClockLead then
-				delay = delay + math.min(2.0, (leadSec - CONFIG.MaxClockLead) * 0.04)
+
+	local delay
+	if CONFIG.TimerHumanizer then
+		local fullmove = tonumber(string.match(fen or "", "%s+(%d+)$")) or 1
+		local pieces = countFenPieces(fen)
+		if fullmove <= CONFIG.FastOpeningMoves then
+			delay = lo * 0.55 + ((math.random() + math.random()) * 0.5) * (hi - lo) * 0.55
+		elseif pieces <= CONFIG.EndgamePieces then
+			delay = lo * 0.5 + ((math.random() + math.random()) * 0.5) * (hi - lo) * 0.5
+		else
+			local r = (math.random() + math.random()) * 0.5
+			delay = lo + r * (hi - lo)
+			if res and res.isCapture then
+				delay = delay * 0.78
+			end
+			-- Occasional realistic think pause when clock is comfortable
+			if (not CONFIG.TimerFast) and (not CONFIG.TimerBlitz) and (type(myClockMs) ~= "number" or myClockMs > 40000) then
+				if math.random() < 0.14 then
+					delay = delay + 0.9 + math.random() * 1.5
+				end
 			end
 		end
+
+		-- Watch clock & balance gap against opponent
+		if type(myClockMs) == "number" and myClockMs > 0 then
+			if myClockMs < 15000 then
+				delay = math.min(delay, CONFIG.TimerBlitz and 0.24 or 0.42)
+			elseif myClockMs < 45000 then
+				delay = math.min(delay, CONFIG.TimerBlitz and 0.34 or (CONFIG.TimerFast and 0.62 or 1.25))
+			end
+			if (not CONFIG.TimerFast) and (not CONFIG.TimerBlitz) and type(oppClockMs) == "number" and oppClockMs > 0 then
+				local leadSec = (myClockMs - oppClockMs) / 1000
+				if leadSec > 6 then
+					-- Ahead on clock: slow down naturally so gap stays close to opponent
+					local add = math.min(3.5, (leadSec - 6) * 0.12)
+					delay = delay + add * (0.65 + math.random() * 0.7)
+				elseif leadSec < -8 then
+					-- Behind on clock: play briskly to catch up
+					local factor = math.clamp(1 + (leadSec + 8) * 0.025, 0.45, 0.92)
+					delay = delay * factor
+				end
+			end
+		end
+	else
+		delay = (lo + hi) * 0.5
 	end
-	return math.clamp(delay, 0.18, 12.0)
+
+	if CONFIG.TimerRandomizer then
+		local spread = math.clamp(tonumber(CONFIG.TimerRandomRange) or 0, 0, 5.0)
+		local scale = CONFIG.TimerBlitz and 0.30 or (CONFIG.TimerFast and 0.50 or 1.0)
+		local sample = CONFIG.TimerHumanizer and ((math.random() + math.random()) * 0.5) or math.random()
+		delay = delay + (sample - 0.5) * spread * scale
+	end
+
+	-- Anti-repeat: never land on virtually the exact same timing twice in a row
+	if CONFIG.TimerHumanizer and STATE.LastDelaySec > 0 and math.abs(delay - STATE.LastDelaySec) < 0.09 then
+		local nudge = (math.random() < 0.5 and -1 or 1) * (0.11 + math.random() * 0.18)
+		delay = delay + nudge
+	end
+
+	delay = math.clamp(delay, CONFIG.TimerBlitz and 0.12 or 0.18, 12.0)
+	STATE.LastDelaySec = delay
+	return delay
+end
+
+-- Real ChessBox hand hover & piece-lift habit (safe, always restores local piece CFrame)
+local handRemote = nil
+local function getHandRemote()
+	if handRemote and handRemote.Parent then return handRemote end
+	local rs = game:GetService("ReplicatedStorage")
+	local cr = rs:FindFirstChild("ChessRemotes")
+	local h = cr and cr:FindFirstChild("Hand")
+	if h and (h:IsA("UnreliableRemoteEvent") or h:IsA("RemoteEvent")) then
+		handRemote = h
+		return h
+	end
+	return nil
+end
+
+local function tableSquareCFrame(t, sqIdx, pieceCode, liftY)
+	local file = (sqIdx - 1) % 8 + 1
+	local rank = math.floor((sqIdx - 1) / 8) + 1
+	local surf = (type(t.surface) == "number") and t.surface or 0.0895
+	local cf = t.board.CFrame * CFrame.new((file - 4.5) * t.sq, surf + (liftY or 0), -(rank - 4.5) * t.sq)
+	if (pieceCode or 0) < 0 then
+		cf = cf * CFrame.Angles(0, math.pi, 0)
+	end
+	return cf
 end
 
 local function executeMoveViaApi(fromSq, toSq, promo)
@@ -2893,22 +2971,115 @@ local function scheduleAutoPlay(st, fen, res, myClockMs, oppClockMs)
 	STATE.AutoPendingAt = os.clock()
 	STATE.AutoExpectedWait = waitSec
 	local searchedPly = st.ply
+	local tableObj = STATE.Tables and STATE.Tables[st.id] or nil
+	local tableId = st.id
+	local fromSq, toSq = res.fromSq, res.toSq
 
 	task.spawn(function()
-		local deadline = os.clock() + waitSec
+		local t0 = os.clock()
+		local deadline = t0 + waitSec
+		local useHold = CONFIG.TimerHumanizer and (not CONFIG.TimerBlitz) and waitSec >= 0.48
+			and tableObj ~= nil and tableObj.board ~= nil and tableObj.board.Parent ~= nil
+			and type(tableObj.sq) == "number" and type(tableObj.pieces) == "table"
+		local holdDur = useHold and math.clamp(waitSec * (0.38 + math.random() * 0.22), 0.26, 0.95) or 0
+		local holdStartAt = deadline - holdDur
+		local glideDur = math.min(0.24, holdDur * 0.45)
+		local glideStartAt = deadline - glideDur
+		local lastHandSend = 0
+		local liftedPiece = nil
+		local baseFromCF = nil
+		local handRem = useHold and getHandRemote() or nil
+		local upVec = (tableObj and tableObj.board) and tableObj.board.CFrame.UpVector or Vector3.new(0, 1, 0)
+		local swaySeed = math.random() * 100
+
+		-- Optional decoy hover square (45% chance when thinking > 1.15s)
+		local decoySq = nil
+		local decoyUntil = 0
+		if useHold and waitSec >= 1.15 and math.random() < 0.45 then
+			local mySign = st.color or 1
+			local cands = {}
+			for sq, p in pairs(tableObj.pieces) do
+				if sq ~= fromSq and type(p) == "table" and p.code and math.sign(p.code) == mySign then
+					cands[#cands + 1] = sq
+				end
+			end
+			if #cands > 0 then
+				decoySq = cands[math.random(1, #cands)]
+				decoyUntil = t0 + (holdStartAt - t0) * (0.55 + math.random() * 0.35)
+			end
+		end
+
+		local function restorePiece()
+			if liftedPiece and liftedPiece.model and liftedPiece.model.Parent and baseFromCF then
+				pcall(function() liftedPiece.model:PivotTo(baseFromCF) end)
+			end
+			liftedPiece = nil
+		end
+
+		local function sendHand(pos, carrySq, holding)
+			if not handRem then return end
+			local nowH = os.clock()
+			if nowH - lastHandSend < 0.075 then return end
+			lastHandSend = nowH
+			pcall(handRem.FireServer, handRem, tableId, pos, carrySq, holding)
+		end
+
 		while os.clock() < deadline do
 			if (not STATE.Alive) or (not CONFIG.Enabled) or (not CONFIG.AutoPlay) or STATE.AutoGen ~= myGen then
+				restorePiece()
 				STATE.AutoPending = false
 				if STATE.LastAutoKey == key then STATE.LastAutoKey = "" end
 				return
 			end
 			if CONFIG.PauseOnBlur and not STATE.WindowFocused then
+				restorePiece()
 				STATE.AutoPending = false
 				if STATE.LastAutoKey == key then STATE.LastAutoKey = "" end
 				return
 			end
-			task.wait(0.05)
+
+			if useHold and tableObj.board and tableObj.board.Parent then
+				local now = os.clock()
+				if now >= holdStartAt then
+					if not liftedPiece then
+						local pEntry = tableObj.pieces[fromSq]
+						if type(pEntry) == "table" and pEntry.model and pEntry.model.Parent then
+							liftedPiece = pEntry
+							baseFromCF = tableSquareCFrame(tableObj, fromSq, pEntry.code, 0)
+						end
+					end
+					if liftedPiece and liftedPiece.model and liftedPiece.model.Parent then
+						local holdProgress = math.clamp((now - holdStartAt) / math.max(holdDur, 0.05), 0, 1)
+						local liftAmt = 0.30 + math.sin(holdProgress * math.pi) * 0.14
+						local curCF
+						if now >= glideStartAt and glideDur > 0.02 then
+							local g = math.clamp((now - glideStartAt) / glideDur, 0, 1)
+							g = g * g * (3 - 2 * g) -- smoothstep
+							local toCF = tableSquareCFrame(tableObj, toSq, liftedPiece.code, 0)
+							local arcY = math.sin(g * math.pi) * 0.42
+							curCF = baseFromCF:Lerp(toCF, g) + upVec * arcY
+						else
+							local swayX = math.sin((now + swaySeed) * 3.1) * 0.025
+							local swayZ = math.cos((now + swaySeed) * 2.4) * 0.025
+							curCF = baseFromCF + upVec * liftAmt + Vector3.new(swayX, 0, swayZ)
+						end
+						pcall(function() liftedPiece.model:PivotTo(curCF) end)
+						sendHand(curCF.Position + upVec * 0.28, fromSq, true)
+					end
+				elseif decoySq and now >= t0 + 0.15 and now < decoyUntil then
+					local dCF = tableSquareCFrame(tableObj, decoySq, st.color, 0.34)
+					sendHand(dCF.Position, 0, false)
+				end
+			end
+			task.wait(0.03)
 		end
+
+		restorePiece()
+		if handRem and tableObj and tableObj.board and tableObj.board.Parent then
+			local endCF = tableSquareCFrame(tableObj, toSq, st.color, 0.30)
+			pcall(handRem.FireServer, handRem, tableId, endCF.Position, 0, false)
+		end
+
 		STATE.AutoPending = false
 		if (not STATE.Alive) or (not CONFIG.Enabled) or (not CONFIG.AutoPlay) or STATE.AutoGen ~= myGen then
 			return
@@ -2965,7 +3136,7 @@ if Library then
 			Footer = "ChessBox [UPD 3] · SF19 Full",
 			FooterLeft = "BeverlyHub",
 			FooterRight = "v" .. HUB_VERSION,
-			Size = UDim2.fromOffset(470, 305),
+			Size = UDim2.fromOffset(490, 395),
 			Center = true,
 			ToggleKeybind = Enum.KeyCode.RightShift,
 		})
@@ -3042,6 +3213,50 @@ if Library then
 			Text = "Pause On Blur",
 			Default = CONFIG.PauseOnBlur,
 			Callback = function(v) CONFIG.PauseOnBlur = v end,
+		})
+
+		local timerSyncing = false
+		local TimerBox = MainTab:AddRightGroupbox("Auto Timer")
+		TimerBox:AddToggle("CB_Humanizer", {
+			Text = "Humanizer",
+			Default = CONFIG.TimerHumanizer,
+			Callback = function(v) CONFIG.TimerHumanizer = v end,
+		})
+		TimerBox:AddToggle("CB_Randomizer", {
+			Text = "Randomizer",
+			Default = CONFIG.TimerRandomizer,
+			Callback = function(v) CONFIG.TimerRandomizer = v end,
+		})
+		TimerBox:AddSlider("CB_RandRange", {
+			Text = "Randomizer (s)",
+			Default = CONFIG.TimerRandomRange, Min = 0.1, Max = 5.0, Rounding = 2,
+			Callback = function(v) CONFIG.TimerRandomRange = v end,
+		})
+		TimerBox:AddToggle("CB_Fast", {
+			Text = "Fast",
+			Default = CONFIG.TimerFast,
+			Callback = function(v)
+				CONFIG.TimerFast = v
+				if v and not timerSyncing and Library.Toggles and Library.Toggles.CB_Blitz then
+					timerSyncing = true
+					CONFIG.TimerBlitz = false
+					pcall(function() Library.Toggles.CB_Blitz:SetValue(false) end)
+					timerSyncing = false
+				end
+			end,
+		})
+		TimerBox:AddToggle("CB_Blitz", {
+			Text = "Blitz",
+			Default = CONFIG.TimerBlitz,
+			Callback = function(v)
+				CONFIG.TimerBlitz = v
+				if v and not timerSyncing and Library.Toggles and Library.Toggles.CB_Fast then
+					timerSyncing = true
+					CONFIG.TimerFast = false
+					pcall(function() Library.Toggles.CB_Fast:SetValue(false) end)
+					timerSyncing = false
+				end
+			end,
 		})
 	end)
 end
@@ -3162,7 +3377,8 @@ trackConn(RunService.Heartbeat:Connect(function()
 		hudTitle.Text = string.format("%s · %s (d%d · %dms)%s", res.san or res.best, res.source or "?", res.depth or 0, res.ms or 0, blurNote)
 		local extra = STATE.AutoPending and string.format("Auto %.1fs", math.max(0, STATE.AutoExpectedWait - (now - STATE.AutoPendingAt)))
 			or (CONFIG.AutoPlay and "Auto ON" or "Manual")
-		hudSub.Text = string.format("%s · %s · %s · %s", sideLbl, extra, CONFIG.PlayStyle, lastExact and "Exact" or "Fallback")
+		local rTag = CONFIG.TimerRandomizer and string.format("±%.1f", (tonumber(CONFIG.TimerRandomRange) or 0) * 0.5) or ""
+		hudSub.Text = string.format("%s · %s · %s%s · %s", sideLbl, extra, getTimerModeLabel(), rTag, CONFIG.PlayStyle)
 	else
 		hudTitle.Text = string.format("ChessBlox · %s · Waiting", sideLbl)
 		hudSub.Text = string.format("Table %s · Ply %d", tostring(st.id), tonumber(st.ply) or 0)
@@ -3238,6 +3454,9 @@ globalEnv.ChessBlox = {
 			engineMode = CONFIG.EngineMode,
 			playStyle = CONFIG.PlayStyle,
 			autoPlay = CONFIG.AutoPlay,
+			timerMode = getTimerModeLabel(),
+			randomizer = CONFIG.TimerRandomizer,
+			randomRange = CONFIG.TimerRandomRange,
 			searching = STATE.Searching,
 			best = STATE.CurrentResult and STATE.CurrentResult.best or nil,
 			san = STATE.CurrentResult and STATE.CurrentResult.san or nil,

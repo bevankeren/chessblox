@@ -10,7 +10,8 @@ Hybrid **Stockfish 19 VPS + Cloud + Independent Offline Luau Engine (`PureChess`
   - **3D Table `SurfaceGui`** aligned to the exact `(8 * sq) / board.Size` playing area on `NormalId.Top` (matching `BoardCoords_1` UV orientation).
   - **2D `Board2D.Board.Squares` Overlay** automatically enabled when 2D board mode is active (flipped for Black).
 - **Hybrid Engine Router**: Stockfish 19 VPS (`MultiPV 1/3`) → `stockfish.online` Cloud fallback → Independent Offline `PureChess` Luau engine (plus optional `LocalWS`).
-- **FairPlay-Aware Defaults**: `PlayStyle = "GM"` by default, `AutoPlay = false` by default, `SmartDelay = true` (`1.2–4.8 s`), `PauseOnBlur = true` (since `FairPlayClient` reports `blur`/`focus`), and `FPStrikes` badge display.
+- **Auto Play Timer Modes**: `Humanizer`, `Randomizer` (+ `Randomizer (s)` spread slider `0.1–5.0`), `Fast`, and `Blitz` (mutually exclusive presets) inside the single `ChessBlox` tab.
+- **FairPlay-Aware Options**: `PlayStyle` supports `Full` (default, strongest), `SuperGM`, `GM`, and `Master`, plus optional `Pause On Blur` (`WindowFocusReleased`), and `FPStrikes` badge display.
 - **Safe Native Auto Play**: moves execute through `Board2DApi:Invoke("move", fromSq, toSq, promo)` using the game's own `MoveCheck.of(MoveKey, ...)` proof, animation, and sound.
 - **Controls**: `RightShift` toggles the BeverlyLIB menu (when reachable). Draggable HUD + Eval Bar remain active even if the UI library cannot be downloaded.
 
